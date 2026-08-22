@@ -1,6 +1,6 @@
 //! Outline tool - Get tree view of schematic with components, pins, and nets
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use schemars::JsonSchema;
@@ -110,7 +110,7 @@ pub struct PinInfo {
 }
 
 /// Net label scope - determines the visibility/reach of a net
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum NetLabelScope {
     /// Global scope - visible across all sheets (from global_label or power symbols)
     #[default]
@@ -161,6 +161,112 @@ impl Tool for OutlineTool {
     }
 }
 
+/// Compute the set of pin numbers that belong to a symbol instance's unit.
+///
+/// Multi-unit symbols place each unit as a separate `SymbolInstance` that still
+/// carries the full pin list. Returning only the current unit's pin numbers lets
+/// callers drop the pins that belong to other units (which would otherwise be
+/// positioned at this instance's placement and merge into phantom nets).
+///
+/// Returns `None` when filtering isn't possible or wouldn't help (no lib_symbol,
+/// or an unrecognized unit) so that all pins are kept — the pre-fix behavior.
+fn unit_pin_numbers(lib_symbol: Option<&Symbol>, unit: u32) -> Option<HashSet<String>> {
+    let symbol = lib_symbol?;
+    let set: HashSet<String> = symbol
+        .pins_for_unit(unit)
+        .map(|p| p.number.number.clone())
+        .collect();
+    if set.is_empty() {
+        None
+    } else {
+        Some(set)
+    }
+}
+
+/// Detect net-name bonds created by net-ties / direct shorts.
+///
+/// When a single physically-connected group carries two or more *distinct*
+/// net-label names, those names denote one electrical node. This covers a
+/// net-tie however it is drawn: a component/symbol whose two pins sit on the
+/// two nets, or — as in KiCAD's power designs — a GND power flag wired
+/// straight to a GNDPWR power flag at a single point. KiCAD treats such a node
+/// as one net (the net-tie is the sanctioned exception to the "one name per
+/// net" rule), so we must too.
+///
+/// Returns a map from every bonded name to a single canonical name (the
+/// lexicographically smallest in its bonded set) so that every net carrying
+/// any of the bonded names is reported under one name. No net name is
+/// special-cased — the rule is purely "physically connected ⇒ same node".
+/// Names that aren't bonded to anything are absent from the map.
+fn compute_net_name_bonds(
+    net_groups: &HashMap<usize, Vec<usize>>,
+    connection_points: &[ConnectionPoint],
+) -> HashMap<String, String> {
+    // Index every distinct label name, and record the set of names co-occurring
+    // in each physically-connected group.
+    let mut name_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut idx_to_name: Vec<String> = Vec::new();
+    let mut bonded_groups: Vec<Vec<usize>> = Vec::new();
+
+    for indices in net_groups.values() {
+        let mut group_name_ids: Vec<usize> = Vec::new();
+        for &idx in indices {
+            if let ConnectionKind::Label { name, .. } = &connection_points[idx].kind {
+                let next = idx_to_name.len();
+                let id = *name_to_idx.entry(name.clone()).or_insert(next);
+                if id == next {
+                    idx_to_name.push(name.clone());
+                }
+                if !group_name_ids.contains(&id) {
+                    group_name_ids.push(id);
+                }
+            }
+        }
+        // A group with two or more distinct names is a net-tie / short.
+        if group_name_ids.len() >= 2 {
+            bonded_groups.push(group_name_ids);
+        }
+    }
+
+    if bonded_groups.is_empty() {
+        return HashMap::new();
+    }
+
+    // Union names that co-occur in a bonded group.
+    let mut uf = UnionFind::new(idx_to_name.len());
+    for group in &bonded_groups {
+        for pair in group.windows(2) {
+            uf.union(pair[0], pair[1]);
+        }
+    }
+
+    // Resolve each name's root, then pick the lexicographically smallest name in
+    // each class as its canonical name.
+    let roots: Vec<usize> = (0..idx_to_name.len()).map(|i| uf.find(i)).collect();
+    let mut canonical: HashMap<usize, String> = HashMap::new();
+    for (i, name) in idx_to_name.iter().enumerate() {
+        let root = roots[i];
+        canonical
+            .entry(root)
+            .and_modify(|c| {
+                if name < c {
+                    *c = name.clone();
+                }
+            })
+            .or_insert_with(|| name.clone());
+    }
+
+    // Map each name to its canonical name, skipping identity entries.
+    let mut result: HashMap<String, String> = HashMap::new();
+    for (name, &idx) in &name_to_idx {
+        let canon = &canonical[&roots[idx]];
+        if canon != name {
+            result.insert(name.clone(), canon.clone());
+        }
+    }
+    result
+}
+
 /// Build the outline from a schematic
 pub fn build_outline(schematic: &Schematic) -> OutlineOutput {
     // Step 1: Collect all connection points
@@ -203,7 +309,18 @@ pub fn build_outline(schematic: &Schematic) -> OutlineOutput {
         // Get lib_symbol for pin names
         let lib_symbol = schematic.lib_symbols.iter().find(|s| s.name == symbol.lib_id);
 
+        // For multi-unit symbols, each placed instance carries the full pin
+        // list but only represents one unit. Restrict to the pins that actually
+        // belong to this instance's unit, otherwise pins from other units land
+        // at this instance's placement and create phantom connections.
+        let unit_pins = unit_pin_numbers(lib_symbol, symbol.unit);
+
         for pin in &symbol.pins {
+            if let Some(allowed) = &unit_pins {
+                if !allowed.contains(&pin.number) {
+                    continue;
+                }
+            }
             if let Some((pos, _angle)) = schematic.get_pin_position(symbol, &pin.number) {
                 // Get pin name from lib_symbol
                 let pin_name = lib_symbol
@@ -348,12 +465,45 @@ pub fn build_outline(schematic: &Schematic) -> OutlineOutput {
         }
     }
 
+    // Step 2.5: Union label points that carry the same net name and scope.
+    //
+    // In KiCAD, two or more labels with the same name (and scope) denote one
+    // electrical net even when they sit on physically-separate wire groups —
+    // e.g. two `RAW` local labels dropped on two different wire groups are the
+    // same net. Physical unioning above only connects points that touch; without
+    // this step each such wire group would be reported as its own net (one
+    // correctly named, others as unrelated duplicates), so we join them here.
+    //
+    // Scope is part of the key because a local `RAW` and a global `RAW` are not
+    // guaranteed to be the same net; same name + same scope always is.
+    {
+        let mut label_first: HashMap<(NetLabelScope, String), usize> = HashMap::new();
+        for i in 0..connection_points.len() {
+            if let ConnectionKind::Label { name, scope } = &connection_points[i].kind {
+                match label_first.entry((*scope, name.clone())) {
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        let first = *e.get();
+                        uf.union(first, i);
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(i);
+                    }
+                }
+            }
+        }
+    }
+
     // Step 3: Group connection points by their root (net)
     let mut net_groups: HashMap<usize, Vec<usize>> = HashMap::new();
     for i in 0..connection_points.len() {
         let root = uf.find(i);
         net_groups.entry(root).or_default().push(i);
     }
+
+    // Step 3.5: Detect net-tie / short bonds between distinct net names, so that
+    // nets joined at a single point (e.g. GND wired to GNDPWR) are reported
+    // under one canonical name instead of as two unrelated nets.
+    let name_bonds = compute_net_name_bonds(&net_groups, &connection_points);
 
     // Step 4: Assign net names and build output
     let mut nets: Vec<NetInfo> = Vec::new();
@@ -412,6 +562,9 @@ pub fn build_outline(schematic: &Schematic) -> OutlineOutput {
                 (name, NetLabelScope::Local)
             }
         };
+        // Apply net-tie bonding: collapse names that are shorted together
+        // (e.g. GND/GNDPWR joined by a net-tie) onto one canonical name.
+        let net_name = name_bonds.get(&net_name).cloned().unwrap_or(net_name);
         let is_global = scope == NetLabelScope::Global;
 
         // Map pins to net
@@ -459,8 +612,16 @@ pub fn build_outline(schematic: &Schematic) -> OutlineOutput {
         // Get lib_symbol for pin names
         let lib_symbol = schematic.lib_symbols.iter().find(|s| s.name == symbol.lib_id);
 
+        // Restrict to this instance's unit for multi-unit symbols (see Step 1).
+        let unit_pins = unit_pin_numbers(lib_symbol, symbol.unit);
+
         let mut pins: Vec<PinInfo> = Vec::new();
         for pin in &symbol.pins {
+            if let Some(allowed) = &unit_pins {
+                if !allowed.contains(&pin.number) {
+                    continue;
+                }
+            }
             let (pos, _angle) = schematic
                 .get_pin_position(symbol, &pin.number)
                 .unwrap_or((Point::new(0.0, 0.0), 0.0));
@@ -763,4 +924,61 @@ fn calculate_bounds(symbol: &SymbolInstance, lib_symbol: Option<&Symbol>, schema
     }
 
     bounds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Helper: build a ConnectionPoint carrying a net label.
+    fn label(name: &str) -> ConnectionPoint {
+        ConnectionPoint {
+            position: Point::new(0.0, 0.0),
+            kind: ConnectionKind::Label {
+                name: name.to_string(),
+                scope: NetLabelScope::Global,
+            },
+        }
+    }
+
+    /// A physical group that carries two distinct net names (a net-tie / short)
+    /// must bond those names onto a single canonical name (the lexicographically
+    /// smallest), while unrelated single-name groups are left untouched.
+    #[test]
+    fn test_net_tie_bonds_distinct_names() {
+        // Connection points: indices 0..=3
+        let connection_points = vec![
+            label("GND"),    // 0
+            label("GNDPWR"), // 1  (tie group with 0)
+            label("GND"),    // 2  (a separate GND-only group)
+            label("VPP"),    // 3  (unrelated, single name)
+        ];
+
+        // Group 0: {GND, GNDPWR} -> net-tie. Group 1: {GND}. Group 2: {VPP}.
+        let mut net_groups: HashMap<usize, Vec<usize>> = HashMap::new();
+        net_groups.insert(0, vec![0, 1]);
+        net_groups.insert(1, vec![2]);
+        net_groups.insert(2, vec![3]);
+
+        let bonds = compute_net_name_bonds(&net_groups, &connection_points);
+
+        // GNDPWR collapses onto GND (smallest in its bonded set).
+        assert_eq!(bonds.get("GNDPWR"), Some(&"GND".to_string()));
+        // GND is already canonical -> identity entries are omitted.
+        assert_eq!(bonds.get("GND"), None);
+        // Unrelated nets are never bonded.
+        assert_eq!(bonds.get("VPP"), None);
+    }
+
+    /// With no group carrying more than one name, there are no bonds at all.
+    #[test]
+    fn test_no_net_tie_no_bonds() {
+        let connection_points = vec![label("GND"), label("VPP")];
+        let mut net_groups: HashMap<usize, Vec<usize>> = HashMap::new();
+        net_groups.insert(0, vec![0]);
+        net_groups.insert(1, vec![1]);
+
+        let bonds = compute_net_name_bonds(&net_groups, &connection_points);
+        assert!(bonds.is_empty());
+    }
 }

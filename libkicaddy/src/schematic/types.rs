@@ -377,8 +377,19 @@ impl Schematic {
             None => (tip_local_x, tip_local_y, 1.0),
         };
 
-        // Apply symbol rotation
-        let sym_angle_rad = symbol.position.angle.to_radians();
+        // Apply symbol rotation.
+        //
+        // The local point has already been Y-flipped (symbol Y-up -> screen
+        // Y-down). KiCAD applies the stored symbol angle *clockwise* in this
+        // screen space, so an un-mirrored part rotates by -angle. Using +angle
+        // is a no-op at 0 and 180 degrees but swaps the X/Y axes at 90 and 270,
+        // which mis-maps pins to nets for quarter-turned parts.
+        //
+        // A mirror reverses the coordinate handedness, which also reverses the
+        // sense of the rotation, so mirrored parts rotate by +angle. `angle_adjust`
+        // is -1 for either mirror and +1 for none, so `-angle_adjust` is exactly
+        // the rotation sign we need (no-mirror -> -1, mirror -> +1).
+        let sym_angle_rad = (-angle_adjust * symbol.position.angle).to_radians();
         let cos_a = sym_angle_rad.cos();
         let sin_a = sym_angle_rad.sin();
 
@@ -572,7 +583,10 @@ impl Schematic {
                     None => (tip_local_x, tip_local_y, 1.0),
                 };
 
-                let sym_angle_rad = symbol.position.angle.to_radians();
+                // Rotate by -angle_adjust*angle: KiCAD applies the stored angle
+                // clockwise, and a mirror reverses that sense (see
+                // get_pin_position for the full explanation).
+                let sym_angle_rad = (-angle_adjust * symbol.position.angle).to_radians();
                 let cos_a = sym_angle_rad.cos();
                 let sin_a = sym_angle_rad.sin();
 

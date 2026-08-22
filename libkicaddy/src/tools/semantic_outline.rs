@@ -8,6 +8,24 @@ use std::fmt;
 
 use crate::connectivity::endpoint::is_power_net_name;
 use crate::schematic::Schematic;
+use crate::symbol::unit_number_from_name;
+
+/// Convert a 1-based unit number into KiCAD's unit letter (1→A, 2→B, … 27→AA).
+///
+/// KiCAD labels the units of a multi-unit symbol A, B, C, … in its UI, so this
+/// matches the reference designators the user sees there (e.g. `U7A`).
+fn unit_letter(mut n: u32) -> String {
+    if n == 0 {
+        return String::new();
+    }
+    let mut s = String::new();
+    while n > 0 {
+        let rem = ((n - 1) % 26) as u8;
+        s.insert(0, (b'A' + rem) as char);
+        n = (n - 1) / 26;
+    }
+    s
+}
 
 /// Component type classification based on reference prefix or lib_id
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,8 +412,24 @@ struct ComponentData {
     value: String,
     pins: Vec<String>,
     pin_num_to_name: HashMap<String, String>,
+    /// Per-pin-number unit-letter suffix for multi-unit symbols (e.g. "A", "B").
+    /// Empty for single-unit symbols and for pins shared across all units.
+    pin_num_to_unit: HashMap<String, String>,
     description: Option<String>,
     component_type: ComponentType,
+}
+
+/// A pin endpoint on a net, carrying both the logical reference (used for
+/// component lookups and passive merging) and the display reference that
+/// includes the multi-unit letter suffix (e.g. `U7A`).
+#[derive(Debug, Clone)]
+struct NetPin {
+    /// Logical reference, e.g. "U7" — the key components are stored under.
+    reference: String,
+    /// Pin name/number as displayed, e.g. "+".
+    pin: String,
+    /// Display reference including unit suffix, e.g. "U7A".
+    display_ref: String,
 }
 
 /// Internal structure for tracking net info during analysis
@@ -405,8 +439,8 @@ struct NetData {
     name: Option<String>,
     /// Net scope
     scope: NetScope,
-    /// Pin connections as (reference, pin)
-    pins: Vec<(String, String)>,
+    /// Pin connections
+    pins: Vec<NetPin>,
 }
 
 /// Build semantic outline from a schematic
@@ -443,13 +477,22 @@ pub fn build_semantic_outline(schematic: &Schematic) -> SemanticOutline {
 
         let component_type = ComponentType::classify(&reference, &symbol.lib_id);
 
-        // Get pin names from lib_symbol and build number→name mapping
+        // Get pin names from lib_symbol and build number→name mapping. Also
+        // record which unit each pin belongs to so multi-unit symbols can be
+        // displayed with KiCAD's unit-letter suffix (e.g. U7A, U7B).
         let lib_symbol = schematic.lib_symbols.iter().find(|s| s.name == symbol.lib_id);
-        let (pins, pin_num_to_name): (Vec<String>, HashMap<String, String>) = if let Some(lib_sym) = lib_symbol {
+        let (pins, pin_num_to_name, pin_num_to_unit): (Vec<String>, HashMap<String, String>, HashMap<String, String>) = if let Some(lib_sym) = lib_symbol {
             let mut pin_names: Vec<String> = Vec::new();
             let mut num_to_name: HashMap<String, String> = HashMap::new();
+            let mut num_to_unit_num: HashMap<String, u32> = HashMap::new();
+            let mut distinct_units: HashSet<u32> = HashSet::new();
 
             for unit in &lib_sym.units {
+                // Unit 0 is common to all units; treat unparsable names as unit 1.
+                let unit_num = unit_number_from_name(&unit.name).unwrap_or(1);
+                if unit_num != 0 {
+                    distinct_units.insert(unit_num);
+                }
                 for p in &unit.pins {
                     // Prefer pin name over number if name is meaningful
                     let name = if p.name.name != "~" && !p.name.name.is_empty() {
@@ -459,18 +502,31 @@ pub fn build_semantic_outline(schematic: &Schematic) -> SemanticOutline {
                     };
                     pin_names.push(name.clone());
                     num_to_name.insert(p.number.number.clone(), name);
+                    num_to_unit_num.insert(p.number.number.clone(), unit_num);
                 }
             }
 
             pin_names.sort();
             pin_names.dedup();
-            (pin_names, num_to_name)
+
+            // Only suffix pins when the symbol genuinely has multiple units.
+            let multi_unit = distinct_units.len() > 1;
+            let num_to_unit: HashMap<String, String> = if multi_unit {
+                num_to_unit_num
+                    .into_iter()
+                    .map(|(num, u)| (num, unit_letter(u)))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+
+            (pin_names, num_to_name, num_to_unit)
         } else {
             let pins: Vec<String> = symbol.pins.iter().map(|p| p.number.clone()).collect();
             let num_to_name: HashMap<String, String> = symbol.pins.iter()
                 .map(|p| (p.number.clone(), p.number.clone()))
                 .collect();
-            (pins, num_to_name)
+            (pins, num_to_name, HashMap::new())
         };
 
         components.insert(reference.clone(), ComponentData {
@@ -479,6 +535,7 @@ pub fn build_semantic_outline(schematic: &Schematic) -> SemanticOutline {
             value,
             pins,
             pin_num_to_name,
+            pin_num_to_unit,
             description,
             component_type,
         });
@@ -496,10 +553,19 @@ pub fn build_semantic_outline(schematic: &Schematic) -> SemanticOutline {
             .unwrap_or_else(|| pin_num.to_string())
     };
 
+    // Helper to get the unit-letter suffix for a pin (empty if not multi-unit)
+    let unit_suffix = |reference: &str, pin_num: &str| -> String {
+        components
+            .get(reference)
+            .and_then(|c| c.pin_num_to_unit.get(pin_num))
+            .cloned()
+            .unwrap_or_default()
+    };
+
     // Step 3: Build net data from raw outline (converting pin numbers to names)
     let mut net_data: Vec<NetData> = Vec::new();
     for net in &raw_outline.nets {
-        let pins: Vec<(String, String)> = net
+        let pins: Vec<NetPin> = net
             .connections
             .iter()
             .filter_map(|conn| {
@@ -507,7 +573,11 @@ pub fn build_semantic_outline(schematic: &Schematic) -> SemanticOutline {
                 if parts.len() == 2 {
                     let reference = parts[0];
                     let pin_num = parts[1];
-                    Some((reference.to_string(), pin_name(reference, pin_num)))
+                    Some(NetPin {
+                        reference: reference.to_string(),
+                        pin: pin_name(reference, pin_num),
+                        display_ref: format!("{}{}", reference, unit_suffix(reference, pin_num)),
+                    })
                 } else {
                     None
                 }
@@ -550,7 +620,8 @@ pub fn build_semantic_outline(schematic: &Schematic) -> SemanticOutline {
     for (net_idx, net) in net_data.iter().enumerate() {
         let net_type = net.name.as_ref().map(|n| NetType::classify(n));
 
-        for (ref_, _pin) in &net.pins {
+        for net_pin in &net.pins {
+            let ref_ = &net_pin.reference;
             let comp = match components.get(ref_.as_str()) {
                 Some(c) if c.component_type.is_two_pin_mergeable() => c,
                 _ => continue,
@@ -739,12 +810,12 @@ pub fn build_semantic_outline(schematic: &Schematic) -> SemanticOutline {
             }
         }
 
-        // Add non-absorbed component pins
-        for (ref_, pin) in &net.pins {
-            if !absorbed.contains(ref_.as_str()) {
+        // Add non-absorbed component pins (displayed with unit suffix, e.g. U7A)
+        for net_pin in &net.pins {
+            if !absorbed.contains(net_pin.reference.as_str()) {
                 endpoints.push(SemanticConnection::Pin {
-                    reference: ref_.to_string(),
-                    pin: pin.to_string(),
+                    reference: net_pin.display_ref.clone(),
+                    pin: net_pin.pin.clone(),
                 });
             }
         }
@@ -877,14 +948,15 @@ fn find_other_pin_net_info(nets: &[NetData], reference: &str, current_net: Optio
         }
 
         // Check if this component has a pin in this net
-        let has_component = net.pins.iter().any(|(ref_, _)| ref_ == reference);
+        let has_component = net.pins.iter().any(|np| np.reference == reference);
         if has_component {
             let other_pins: Vec<_> = net.pins.iter()
-                .filter(|(ref_, _)| ref_ != reference)
+                .filter(|np| np.reference != reference)
                 .collect();
 
             let single_other_pin = if other_pins.len() == 1 {
-                Some(format!("{}:{}", other_pins[0].0, other_pins[0].1))
+                // Use the display reference so a series target reads e.g. "U7A:+"
+                Some(format!("{}:{}", other_pins[0].display_ref, other_pins[0].pin))
             } else {
                 None
             };
@@ -902,6 +974,20 @@ fn find_other_pin_net_info(nets: &[NetData], reference: &str, current_net: Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_unit_letter() {
+        // KiCAD unit numbering: 1->A, 2->B, ... matching the UI reference suffix.
+        assert_eq!(unit_letter(1), "A");
+        assert_eq!(unit_letter(2), "B");
+        assert_eq!(unit_letter(5), "E");
+        assert_eq!(unit_letter(26), "Z");
+        // Spreadsheet-style rollover past Z.
+        assert_eq!(unit_letter(27), "AA");
+        assert_eq!(unit_letter(28), "AB");
+        // Unit 0 is "common to all units" and gets no suffix.
+        assert_eq!(unit_letter(0), "");
+    }
 
     #[test]
     fn test_component_type_classify() {
